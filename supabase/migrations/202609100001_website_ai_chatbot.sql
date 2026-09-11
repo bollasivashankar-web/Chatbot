@@ -1,0 +1,25 @@
+-- Default model dimension: 384. Change vector dimensions and re-ingest when changing models.
+create schema if not exists extensions;
+create extension if not exists vector with schema extensions;
+create table public.websites (id uuid primary key default gen_random_uuid(), base_url text not null, normalized_url text not null unique, domain text not null, status text not null default 'pending' check (status in ('pending','crawling','processing','completed','failed')), processing_step text, pages_count integer not null default 0 check (pages_count >= 0), chunks_count integer not null default 0 check (chunks_count >= 0), error_message text, created_at timestamptz not null default now(), updated_at timestamptz not null default now());
+create table public.pages (id uuid primary key default gen_random_uuid(), website_id uuid not null references public.websites(id) on delete cascade, url text not null, normalized_url text not null, title text, content text, content_hash text, crawl_status text not null default 'pending' check (crawl_status in ('pending','completed','skipped','failed')), last_crawled_at timestamptz, created_at timestamptz not null default now(), updated_at timestamptz not null default now(), unique (website_id, normalized_url));
+create table public.chunks (id uuid primary key default gen_random_uuid(), website_id uuid not null references public.websites(id) on delete cascade, page_id uuid not null references public.pages(id) on delete cascade, chunk_index integer not null check (chunk_index >= 0), heading text, content text not null check (length(trim(content)) > 0), token_count integer not null check (token_count > 0), embedding extensions.vector(384) not null, search_vector tsvector generated always as (to_tsvector('english', coalesce(heading, '') || ' ' || content)) stored, created_at timestamptz not null default now(), unique (page_id, chunk_index));
+create index pages_website_id_idx on public.pages (website_id);
+create index pages_website_url_idx on public.pages (website_id, normalized_url);
+create index chunks_website_id_idx on public.chunks (website_id);
+create index chunks_page_id_idx on public.chunks (page_id);
+create index chunks_search_vector_idx on public.chunks using gin (search_vector);
+create index chunks_embedding_hnsw_idx on public.chunks using hnsw (embedding extensions.vector_cosine_ops);
+create or replace function public.set_updated_at() returns trigger language plpgsql security invoker set search_path = public as $$ begin new.updated_at = now(); return new; end; $$;
+create trigger websites_set_updated_at before update on public.websites for each row execute function public.set_updated_at();
+create trigger pages_set_updated_at before update on public.pages for each row execute function public.set_updated_at();
+create or replace function public.match_chunks_vector(query_embedding extensions.vector(384), filter_website_id uuid, match_count integer default 20) returns table(chunk_id uuid, content text, heading text, page_url text, page_title text, similarity double precision) language sql stable security invoker set search_path = public, extensions as $$ select c.id, c.content, c.heading, p.url, p.title, 1 - (c.embedding <=> query_embedding) from public.chunks c join public.pages p on p.id = c.page_id where c.website_id = filter_website_id order by c.embedding <=> query_embedding asc limit least(greatest(match_count, 1), 50); $$;
+create or replace function public.match_chunks_keyword(query_text text, filter_website_id uuid, match_count integer default 20) returns table(chunk_id uuid, content text, heading text, page_url text, page_title text, relevance double precision) language sql stable security invoker set search_path = public as $$ with query as (select websearch_to_tsquery('english', query_text) as value) select c.id, c.content, c.heading, p.url, p.title, ts_rank_cd(c.search_vector, query.value)::double precision from public.chunks c join public.pages p on p.id = c.page_id cross join query where c.website_id = filter_website_id and c.search_vector @@ query.value order by ts_rank_cd(c.search_vector, query.value) desc limit least(greatest(match_count, 1), 50); $$;
+alter table public.websites enable row level security; alter table public.pages enable row level security; alter table public.chunks enable row level security;
+revoke all on function public.match_chunks_vector(extensions.vector, uuid, integer) from public, anon, authenticated;
+revoke all on function public.match_chunks_keyword(text, uuid, integer) from public, anon, authenticated;
+revoke all on function public.set_updated_at() from public, anon, authenticated;
+grant usage on schema public, extensions to service_role;
+grant select, insert, update, delete on public.websites, public.pages, public.chunks to service_role;
+grant execute on function public.match_chunks_vector(extensions.vector, uuid, integer) to service_role;
+grant execute on function public.match_chunks_keyword(text, uuid, integer) to service_role;
