@@ -1,6 +1,5 @@
 import asyncio
 import logging
-from typing import Any, Callable, cast
 
 from fastapi import APIRouter, HTTPException  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 
@@ -14,7 +13,7 @@ from app.services.embedding_service import get_embedding_service
 from app.services.hybrid_search_service import HybridSearchService
 from app.services.keyword_search_service import KeywordSearchService
 from app.services.llm_service import LLMService
-from app.services.relevance_service import NOT_FOUND, RelevanceService
+from app.services.relevance_service import RelevanceService, is_not_found
 from app.services.reranker_service import get_reranker_service
 from app.services.vector_search_service import VectorSearchService
 
@@ -24,39 +23,34 @@ router: APIRouter = APIRouter(prefix="/api", tags=["chat"])  # pyright: ignore[r
 
 @router.post("/chat", response_model=ChatResponse)  # pyright: ignore[reportUnknownMemberType, reportUntypedFunctionDecorator]
 async def chat(payload: ChatRequest) -> ChatResponse:
-    if not WebsiteRepository().get(payload.website_id):
+    website_id = str(payload.website_id)
+    try:
+        website = await asyncio.to_thread(WebsiteRepository().get, website_id)
+    except Exception:
+        logger.exception("Unable to load website %s", website_id)
+        raise HTTPException(status_code=503, detail="The Supabase database is unavailable. Try again shortly.") from None
+    if not website:
         raise HTTPException(status_code=404, detail="Website not found. Select an available website and try again.")
     settings = get_settings()
     try:
         embedding = await asyncio.to_thread(get_embedding_service().embed_query, payload.question)
-        vector_search = cast(
-            Callable[[str, list[float], int], list[dict[str, object]]],
-            getattr(VectorSearchService(), "search"),
+        vector, keyword = await asyncio.gather(
+            asyncio.to_thread(VectorSearchService().search, website_id, embedding, settings.vector_top_k),
+            asyncio.to_thread(KeywordSearchService().search, website_id, payload.question, settings.keyword_top_k),
         )
-        keyword_search = cast(
-            Callable[[str, str, int], list[dict[str, object]]],
-            getattr(KeywordSearchService(), "search"),
-        )
-        vector_result, keyword_result = await asyncio.gather(
-            asyncio.to_thread(vector_search, payload.website_id, embedding, settings.vector_top_k),
-            asyncio.to_thread(keyword_search, payload.website_id, payload.question, settings.keyword_top_k),
-        )
-        vector = vector_result
-        keyword = keyword_result
-        merge = cast(Callable[..., Any], getattr(HybridSearchService(), "merge"))
-        candidates = merge(vector, keyword, settings.rrf_k, 20)
-        reranked = await asyncio.to_thread(get_reranker_service().rerank, payload.question, candidates, settings.rerank_top_k)
+        candidates = HybridSearchService().merge(vector, keyword, settings.rrf_k, 20)
+        reranked = get_reranker_service().rerank(payload.question, candidates, settings.rerank_top_k)
         retrieval = RetrievalInfo(candidates_count=len(candidates), reranked_count=len(reranked), top_score=reranked[0].score if reranked else None)
-        if not RelevanceService().is_relevant(reranked, settings.relevance_threshold):
-            answer, sources = await LLMService().answer_general(payload.question), []
-        else:
+        llm = LLMService()
+        answer, sources = "", []
+        if RelevanceService().is_relevant(reranked, settings.relevance_threshold):
             context, sources = ContextBuilder().build(reranked)
-            answer = await LLMService().answer_from_context(payload.question, context)
-            if answer == NOT_FOUND:
-                answer, sources = await LLMService().answer_general(payload.question), []
+            answer = await llm.answer_from_context(payload.question, context)
+        if not answer or is_not_found(answer):
+            answer, sources = await llm.answer_general(payload.question), []
         await asyncio.to_thread(
             ChatHistoryRepository().save_exchange,
-            website_id=payload.website_id,
+            website_id=website_id,
             question=payload.question,
             answer=answer,
             sources=[source.model_dump(mode="json") for source in sources],
@@ -65,5 +59,5 @@ async def chat(payload: ChatRequest) -> ChatResponse:
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception:
-        logger.exception("Chat failed for website %s", payload.website_id)
+        logger.exception("Chat failed for website %s", website_id)
         raise HTTPException(status_code=502, detail="Unable to answer that question right now.") from None

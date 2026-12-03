@@ -8,3 +8,4 @@ dist/
 *.tsbuildinfo
 .pytest_cache/
 supabase/.temp/
+venv/

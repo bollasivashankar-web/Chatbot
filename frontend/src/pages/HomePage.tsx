@@ -11,6 +11,7 @@ const errorText = (error: unknown) => {
     if (!error.response) return "Cannot reach the FastAPI backend. Start it from backend with: python -m uvicorn app.main:app --reload";
     const detail = error.response.data && typeof error.response.data === "object" && "detail" in error.response.data ? error.response.data.detail : undefined;
     if (typeof detail === "string") return detail;
+    if (Array.isArray(detail) && typeof detail[0]?.msg === "string") return detail[0].msg;
   }
   return error instanceof Error ? error.message : "Something went wrong. Please try again.";
 };

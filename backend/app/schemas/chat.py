@@ -1,6 +1,7 @@
 # pyright: reportMissingImports=false, reportUnknownVariableType=false, reportUntypedBaseClass=false
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -8,7 +9,7 @@ from app.schemas.common import RetrievalInfo, Source
 
 
 class ChatRequest(BaseModel):
-    website_id: str = Field(min_length=1)
+    website_id: UUID
     question: str = Field(min_length=3, max_length=2000)
 
 

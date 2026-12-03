@@ -8,7 +8,7 @@ from typing import Any, cast
 from urllib.parse import urljoin, urlparse
 
 import requests  # type: ignore[reportMissingImports, reportMissingModuleSource]
-from bs4 import BeautifulSoup  # type: ignore[reportMissingImports]
+from bs4 import BeautifulSoup, UnicodeDammit  # type: ignore[reportMissingImports]
 
 from app.core.config import Settings
 from app.services.robots_service import RobotsService
@@ -55,10 +55,18 @@ class WebsiteCrawler:
                     target = self._normalise_internal_url(urljoin(url, location), domain) if location else None
                     return self._fetch(target, domain, redirects + 1) if redirects < 5 and target else None
                 response.raise_for_status()
-                if "text/html" not in response.headers.get("content-type", "").lower() or int(response.headers.get("content-length", 0)) > self.settings.max_page_bytes:
+                if "text/html" not in response.headers.get("content-type", "").lower():
                     return None
-                content = response.content
-                return CrawledPage(normalize_url(response.url), content.decode(response.encoding or "utf-8", errors="replace")) if len(content) <= self.settings.max_page_bytes else None
+                # Read in blocks so a missing or false Content-Length cannot pull an unbounded body into memory.
+                content = bytearray()
+                for block in response.iter_content(65_536):
+                    content += block
+                    if len(content) > self.settings.max_page_bytes:
+                        return None
+                # requests assumes ISO-8859-1 when the header has no charset, which garbles UTF-8 pages ("Â£"); let bs4 honour <meta charset> or sniff.
+                declared = [response.encoding] if "charset=" in response.headers.get("content-type", "").lower() and response.encoding else []
+                html = UnicodeDammit(bytes(content), declared, is_html=True).unicode_markup or content.decode("utf-8", errors="replace")
+                return CrawledPage(normalize_url(response.url), html)
             except requests.RequestException as exc:
                 if attempt == 2:
                     logger.info("Skipping %s after retries: %s", url, exc)

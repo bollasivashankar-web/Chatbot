@@ -1,15 +1,13 @@
 import logging
-from typing import Any, Protocol, cast
+from typing import Any
+from uuid import UUID
 
-from fastapi import APIRouter as _APIRouter, HTTPException as _HTTPException  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
+from fastapi import APIRouter, HTTPException  # pyright: ignore[reportMissingImports, reportUnknownVariableType]
 
 from app.repositories.chat_history_repository import ChatHistoryRepository
 from app.repositories.website_repository import WebsiteRepository
 from app.schemas.chat import ChatMessage
 from app.schemas.website import WebsiteDeleteResponse, WebsiteSummary
-
-APIRouter: Any = cast(Any, _APIRouter)
-HTTPException: Any = cast(Any, _HTTPException)
 
 router: Any = APIRouter(prefix="/api/websites", tags=["websites"])
 logger = logging.getLogger(__name__)
@@ -28,63 +26,53 @@ CHAT_HISTORY_SCHEMA_MISSING = (
 )
 
 
-def _database_error_detail(error: Exception) -> str:
+def _database_error(error: Exception, action: str) -> HTTPException:
+    logger.exception("Unable to %s", action)
     if getattr(error, "code", None) != "PGRST205":
-        return DATABASE_UNAVAILABLE
-    return CHAT_HISTORY_SCHEMA_MISSING if "chat_messages" in str(error) else DATABASE_SCHEMA_MISSING
+        detail = DATABASE_UNAVAILABLE
+    else:
+        detail = CHAT_HISTORY_SCHEMA_MISSING if "chat_messages" in str(error) else DATABASE_SCHEMA_MISSING
+    return HTTPException(status_code=503, detail=detail)
 
 
-class _WebsiteRepository(Protocol):
-    def list(self) -> list[dict[str, Any]]: ...
-
-    def get(self, website_id: str) -> dict[str, Any] | None: ...
-
-    def delete(self, website_id: str) -> bool: ...
-
-
-def _repository() -> _WebsiteRepository:
-    return cast(_WebsiteRepository, WebsiteRepository())
-
-
-@router.get("", response_model=list[WebsiteSummary])
-def list_websites() -> list[dict[str, Any]]:
+def _get_or_404(website_id: UUID) -> dict[str, object]:
     try:
-        return _repository().list()
+        website = WebsiteRepository().get(str(website_id))
     except Exception as exc:
-        logger.exception("Unable to list websites")
-        raise HTTPException(status_code=503, detail=_database_error_detail(exc)) from None
-
-
-@router.get("/{website_id}", response_model=WebsiteSummary)
-def get_website(website_id: str) -> dict[str, Any]:
-    try:
-        website = _repository().get(website_id)
-    except Exception as exc:
-        logger.exception("Unable to get website %s", website_id)
-        raise HTTPException(status_code=503, detail=_database_error_detail(exc)) from None
+        raise _database_error(exc, f"get website {website_id}") from None
     if not website:
         raise HTTPException(status_code=404, detail="Website not found.")
     return website
 
 
-@router.get("/{website_id}/messages", response_model=list[ChatMessage])
-def list_chat_messages(website_id: str) -> list[dict[str, object]]:
-    if not _repository().get(website_id):
-        raise HTTPException(status_code=404, detail="Website not found.")
+@router.get("", response_model=list[WebsiteSummary])
+def list_websites() -> list[dict[str, object]]:
     try:
-        return ChatHistoryRepository().list_for_website(website_id)
+        return WebsiteRepository().list()
     except Exception as exc:
-        logger.exception("Unable to load chat history for website %s", website_id)
-        raise HTTPException(status_code=503, detail=_database_error_detail(exc)) from None
+        raise _database_error(exc, "list websites") from None
+
+
+@router.get("/{website_id}", response_model=WebsiteSummary)
+def get_website(website_id: UUID) -> dict[str, object]:
+    return _get_or_404(website_id)
+
+
+@router.get("/{website_id}/messages", response_model=list[ChatMessage])
+def list_chat_messages(website_id: UUID) -> list[dict[str, object]]:
+    _get_or_404(website_id)
+    try:
+        return ChatHistoryRepository().list_for_website(str(website_id))
+    except Exception as exc:
+        raise _database_error(exc, f"load chat history for website {website_id}") from None
 
 
 @router.delete("/{website_id}", response_model=WebsiteDeleteResponse)
-def delete_website(website_id: str) -> WebsiteDeleteResponse:
+def delete_website(website_id: UUID) -> WebsiteDeleteResponse:
     try:
-        deleted = _repository().delete(website_id)
+        deleted = WebsiteRepository().delete(str(website_id))
     except Exception as exc:
-        logger.exception("Unable to delete website %s", website_id)
-        raise HTTPException(status_code=503, detail=_database_error_detail(exc)) from None
+        raise _database_error(exc, f"delete website {website_id}") from None
     if not deleted:
         raise HTTPException(status_code=404, detail="Website not found.")
-    return WebsiteDeleteResponse(id=website_id, deleted=True)
+    return WebsiteDeleteResponse(id=str(website_id), deleted=True)

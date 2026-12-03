@@ -11,7 +11,7 @@ except ImportError:  # pragma: no cover
     OpenAIClient = None
 
 from app.core.config import get_settings
-from app.services.relevance_service import NOT_FOUND
+from app.services.relevance_service import NOT_FOUND, is_not_found
 
 SYSTEM_PROMPT = (
     "You are a website-specific AI assistant. Answer only using the provided website context. "
@@ -132,7 +132,7 @@ class LLMService:
 
     async def answer_from_context(self, question: str, context: str) -> str:
         answer = await self.answer(question, context)
-        return answer if answer != NOT_FOUND else await self.answer(question, context, EVIDENCE_RETRY_PROMPT)
+        return answer if not is_not_found(answer) else await self.answer(question, context, EVIDENCE_RETRY_PROMPT)
 
     async def answer_general(self, question: str) -> str:
         answer = await self.answer(question, "", GENERAL_PROMPT)

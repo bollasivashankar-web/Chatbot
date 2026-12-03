@@ -42,7 +42,7 @@ class IngestionService:
             websites.update(website_id, status="crawling", processing_step="Crawling website")
             crawled = WebsiteCrawler(settings).crawl(normalized_url)
             websites.update(website_id, status="processing", processing_step="Extracting and indexing content")
-            page_count = chunk_count = 0
+            indexed_urls: set[str] = set()
             extractor, cleaner, deduplicator = ContentExtractor(), ContentCleaner(), Deduplicator()
             chunker = ChunkingService(settings.chunk_size, settings.chunk_overlap)
             embeddings = get_embedding_service()
@@ -57,8 +57,8 @@ class IngestionService:
                 content = "\n".join(section.content for section in cleaned.sections)
                 content_hash = deduplicator.page_hash(content)
                 existing = pages.get_by_url(website_id, crawled_page.url)
+                indexed_urls.add(crawled_page.url)
                 if existing and existing.get("content_hash") == content_hash:
-                    page_count += 1
                     continue
                 page = pages.save({"website_id": website_id, "url": crawled_page.url, "normalized_url": crawled_page.url, "title": cleaned.title, "content": content, "content_hash": content_hash, "crawl_status": "completed", "last_crawled_at": datetime.now(timezone.utc).isoformat()})
                 drafts = chunker.chunk(cleaned)
@@ -76,8 +76,9 @@ class IngestionService:
                         "embedding": vector,
                     })
                 chunks.replace_for_page(page["id"], rows)
-                page_count += 1
-                chunk_count += len(rows)
+            # Only prune after a crawl that indexed something, so an outage never wipes a working index.
+            if indexed_urls:
+                pages.delete_except(website_id, indexed_urls)
             total_pages, total_chunks = self._record_totals(pages, chunks, website_id)
             if not total_chunks:
                 raise ValueError("No meaningful website content was available for indexing.")
